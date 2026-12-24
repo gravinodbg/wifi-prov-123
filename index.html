@@ -1,0 +1,121 @@
+﻿<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="theme-color" content="#1a73e8" />
+  <link rel="manifest" href="./manifest.json" />
+  <title>DoughMetry BLE Wi-Fi</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 440px; margin: 1.5rem auto; padding: 0 1rem; background: #f5f5f5; color: #222; }
+    .card { background: #fff; padding: 1.25rem; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
+    h2 { margin-top: 0; font-size: 1.25rem; }
+    label { display: block; margin-top: 0.9rem; font-weight: 600; font-size: 0.9rem; }
+    input, button { width: 100%; padding: 0.7rem; margin-top: 0.3rem; box-sizing: border-box; border-radius: 8px; border: 1px solid #ccc; font-size: 1rem; }
+    button { margin-top: 0.9rem; cursor: pointer; font-weight: 600; border: none; background: #1a73e8; color: #fff; }
+    button.sec { background: #e0e0e0; color: #222; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .row { display: flex; gap: 0.5rem; }
+    pre { background: #111; color: #0f0; padding: 0.75rem; border-radius: 8px; min-height: 110px; max-height: 220px; overflow-y: auto; white-space: pre-wrap; font-size: 0.85rem; margin-top: 0.4rem; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Provisioning BLE — LievitoMeter</h2>
+
+    <div class="row">
+      <button id="btnConnect" type="button">Connetti BLE</button>
+      <button id="btnDisconnect" type="button" class="sec" disabled>Disconnetti</button>
+    </div>
+
+    <label for="ssid">Nome rete Wi-Fi (SSID)</label>
+    <input id="ssid" type="text" placeholder="Casa_IoT_30" autocomplete="off" />
+
+    <label for="pass">Password Wi-Fi</label>
+    <input id="pass" type="password" placeholder="Password" autocomplete="off" />
+
+    <button id="btnSend" type="button" disabled>Invia credenziali</button>
+
+    <label>Log / Stato</label>
+    <pre id="log"></pre>
+  </div>
+
+  <script>
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js").catch(() => {});
+      });
+    }
+
+    const SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+    const CHAR_WIFI_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+    const CHAR_STAT_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
+
+    let device, wifiChar, statChar;
+    const logEl = document.getElementById("log");
+    const log = (msg) => {
+      logEl.textContent += msg + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+    };
+
+    document.getElementById("btnConnect").addEventListener("click", async () => {
+      try {
+        if (!navigator.bluetooth) {
+          log("ERRORE: Web Bluetooth non disponibile. Usa Chrome su Android o PC in HTTPS/localhost.");
+          return;
+        }
+        log("Ricerca LievitoMeter-BLE...");
+        device = await navigator.bluetooth.requestDevice({
+          filters: [{ name: "LievitoMeter-BLE" }],
+          optionalServices: [SERVICE_UUID]
+        });
+
+        device.addEventListener("gattserverdisconnected", () => {
+          log("Disconnesso dal dispositivo.");
+          document.getElementById("btnSend").disabled = true;
+          document.getElementById("btnDisconnect").disabled = true;
+        });
+
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        wifiChar = await service.getCharacteristic(CHAR_WIFI_UUID);
+        statChar = await service.getCharacteristic(CHAR_STAT_UUID);
+
+        await statChar.startNotifications();
+        statChar.addEventListener("characteristicvaluechanged", (e) => {
+          const text = new TextDecoder().decode(e.target.value);
+          log("STAT: " + text.trim());
+        });
+
+        log("Connesso e notifiche attive.");
+        document.getElementById("btnSend").disabled = false;
+        document.getElementById("btnDisconnect").disabled = false;
+      } catch (err) {
+        log("ERRORE: " + err.message);
+      }
+    });
+
+    document.getElementById("btnSend").addEventListener("click", async () => {
+      const ssid = document.getElementById("ssid").value.trim();
+      const pass = document.getElementById("pass").value;
+      if (!ssid || !wifiChar) return;
+
+      const payload = new TextEncoder().encode(`${ssid}|${pass}\n`);
+      try {
+        if (wifiChar.properties.writeWithoutResponse) {
+          await wifiChar.writeValueWithoutResponse(payload);
+        } else {
+          await wifiChar.writeValue(payload);
+        }
+        log(`Inviato SSID="${ssid}"...`);
+      } catch (err) {
+        log("ERRORE scrittura: " + err.message);
+      }
+    });
+
+    document.getElementById("btnDisconnect").addEventListener("click", () => {
+      if (device && device.gatt.connected) device.gatt.disconnect();
+    });
+  </script>
+</body>
+</html>

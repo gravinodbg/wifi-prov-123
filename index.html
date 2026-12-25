@@ -1,32 +1,50 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="it">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="theme-color" content="#1a73e8" />
   <link rel="manifest" href="./manifest.json" />
-  <title>BLE Wi-Fi</title>
+  <title>BLE Wi-Fi — LievitoMeter</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; max-width: 440px; margin: 1.5rem auto; padding: 0 1rem; background: #f5f5f5; color: #222; }
-    .card { background: #fff; padding: 1.25rem; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
-    h2 { margin-top: 0; font-size: 1.25rem; }
-    label { display: block; margin-top: 0.9rem; font-weight: 600; font-size: 0.9rem; }
-    input, button { width: 100%; padding: 0.7rem; margin-top: 0.3rem; box-sizing: border-box; border-radius: 8px; border: 1px solid #ccc; font-size: 1rem; }
-    button { margin-top: 0.9rem; cursor: pointer; font-weight: 600; border: none; background: #1a73e8; color: #fff; }
-    button.sec { background: #e0e0e0; color: #222; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 460px; margin: 1.25rem auto; padding: 0 1rem; background: #f5f5f5; color: #222; }
+    .card { background: #fff; padding: 1.2rem; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
+    h2 { margin: 0 0 0.75rem; font-size: 1.2rem; }
+    label { display: block; margin-top: 0.85rem; font-weight: 600; font-size: 0.9rem; }
+    input, button { width: 100%; padding: 0.68rem; margin-top: 0.3rem; box-sizing: border-box; border-radius: 8px; border: 1px solid #ccc; font-size: 0.98rem; }
+    button { margin-top: 0.75rem; cursor: pointer; font-weight: 600; border: none; background: #1a73e8; color: #fff; }
+    button.sec { background: #e5e7eb; color: #111; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
     .row { display: flex; gap: 0.5rem; }
-    pre { background: #111; color: #0f0; padding: 0.75rem; border-radius: 8px; min-height: 110px; max-height: 220px; overflow-y: auto; white-space: pre-wrap; font-size: 0.85rem; margin-top: 0.4rem; }
+    .kpi { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; margin-top: 0.9rem; }
+    .kpi > div { background: #f1f5ff; padding: 0.6rem 0.7rem; border-radius: 8px; font-size: 0.85rem; }
+    .kpi span { display: block; font-size: 1.02rem; font-weight: 700; margin-top: 0.15rem; }
+    canvas { width: 100%; height: 220px; margin-top: 0.9rem; background: #fafafa; border: 1px solid #e5e7eb; border-radius: 10px; display: block; }
+    pre { background: #111; color: #0f0; padding: 0.7rem; border-radius: 8px; min-height: 95px; max-height: 190px; overflow-y: auto; white-space: pre-wrap; font-size: 0.82rem; margin-top: 0.35rem; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h2>Provisioning BLE — LievitoMeter</h2>
+    <h2>Provisioning &amp; Lievitazione</h2>
 
     <div class="row">
       <button id="btnConnect" type="button">Connetti BLE</button>
       <button id="btnDisconnect" type="button" class="sec" disabled>Disconnetti</button>
     </div>
+
+    <div class="row">
+      <button id="btnSync" type="button" class="sec" disabled>Aggiorna grafico</button>
+      <button id="btnClear" type="button" class="sec">Pulisci</button>
+    </div>
+
+    <div class="kpi">
+      <div>Iniziale / Attuale<span id="kInitCurr">-- / -- mm</span></div>
+      <div>Target / Crescita<span id="kTargetGrowth">-- / --</span></div>
+      <div>Avanzamento<span id="kProg">-- %</span></div>
+      <div>Velocità<span id="kRate">-- mm/h</span></div>
+    </div>
+
+    <canvas id="chart" width="420" height="220"></canvas>
 
     <label for="ssid">Nome rete Wi-Fi (SSID)</label>
     <input id="ssid" type="text" placeholder="Nome rete Wi-Fi" autocomplete="off" />
@@ -50,18 +68,290 @@
     const SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
     const CHAR_WIFI_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
     const CHAR_STAT_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
+    const STORAGE_KEY = "doughmetry_series_v2";
 
     let device, wifiChar, statChar;
+    let rxBuffer = "";
+    let batch = null; // { runId, meta: {}, points: [] }
+
+    let runId = null;
+    let meta = { init: null, curr: null, target: null, growth: null, closed: false };
+    let series = [];
+
     const logEl = document.getElementById("log");
     const log = (msg) => {
       logEl.textContent += msg + "\n";
       logEl.scrollTop = logEl.scrollHeight;
     };
 
+    function loadState() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+        if (!raw) return;
+        runId = raw.runId ?? null;
+        meta = { init: null, curr: null, target: null, growth: null, closed: false, ...(raw.meta || {}) };
+        series = Array.isArray(raw.points) ? raw.points : [];
+      } catch (_) {}
+    }
+
+    function saveState() {
+      try {
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({ runId, meta, points: series.slice(-400) })
+        );
+      } catch (_) {}
+    }
+
+    function normalizeTs(rawTs) {
+      if (!rawTs) return Date.now();
+      const num = Number(rawTs);
+      if (!Number.isNaN(num)) return num < 1e12 ? num * 1000 : num;
+      const parsed = Date.parse(rawTs);
+      return Number.isNaN(parsed) ? Date.now() : parsed;
+    }
+
+    function mergePoints(incoming) {
+      const map = new Map(series.map(p => [p.ts, p.curr]));
+      for (const p of incoming) {
+        if (Number.isFinite(p.curr)) map.set(p.ts, p.curr);
+      }
+      series = Array.from(map.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([ts, curr]) => ({ ts, curr }))
+        .slice(-400);
+    }
+
+    function updateKPIs() {
+      const { init, curr, target, growth, closed } = meta;
+      const suffix = closed ? " (chiusa)" : "";
+      document.getElementById("kInitCurr").textContent =
+        `${init ?? "--"} / ${curr ?? "--"} mm${suffix}`;
+      document.getElementById("kTargetGrowth").textContent =
+        `${target ?? "--"} / ${growth ?? "--"}`;
+
+      if (init !== null && curr !== null && target !== null && target !== init) {
+        const pct = Math.max(0, Math.min(200, ((curr - init) / (target - init)) * 100));
+        document.getElementById("kProg").textContent = `${pct.toFixed(0)} %`;
+      } else {
+        document.getElementById("kProg").textContent = "-- %";
+      }
+
+      if (series.length >= 2) {
+        const a = series[series.length - 2];
+        const b = series[series.length - 1];
+        const hours = (b.ts - a.ts) / 3600000;
+        if (hours > 0.01) {
+          const rate = (b.curr - a.curr) / hours;
+          document.getElementById("kRate").textContent = `${rate.toFixed(1)} mm/h`;
+          return;
+        }
+      }
+      document.getElementById("kRate").textContent = "-- mm/h";
+    }
+
+    function drawChart() {
+      const canvas = document.getElementById("chart");
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width;
+      const h = canvas.height;
+      const pad = { top: 18, right: 16, bottom: 26, left: 42 };
+
+      ctx.clearRect(0, 0, w, h);
+
+      if (!series.length) {
+        ctx.fillStyle = "#666";
+        ctx.font = "13px system-ui, sans-serif";
+        ctx.fillText("Nessun dato. Connetti e premi Aggiorna grafico.", 22, h / 2);
+        updateKPIs();
+        return;
+      }
+
+      const values = series.map(p => p.curr);
+      if (meta.init !== null) values.push(meta.init);
+      if (meta.target !== null) values.push(meta.target);
+
+      const minY = Math.min(...values) - 2;
+      const maxY = Math.max(...values) + 2;
+      const spanY = Math.max(1, maxY - minY);
+
+      const t0 = series[0].ts;
+      const t1 = series[series.length - 1].ts;
+      const spanT = Math.max(1, t1 - t0);
+
+      const xOf = (ts) => series.length === 1
+        ? (pad.left + (w - pad.right)) / 2
+        : pad.left + ((ts - t0) / spanT) * (w - pad.left - pad.right);
+      const yOf = (val) => h - pad.bottom - ((val - minY) / spanY) * (h - pad.top - pad.bottom);
+
+      ctx.strokeStyle = "#e5e7eb";
+      ctx.lineWidth = 1;
+      ctx.fillStyle = "#666";
+      ctx.font = "11px system-ui, sans-serif";
+      for (let i = 0; i <= 4; i++) {
+        const val = minY + (spanY * i) / 4;
+        const y = yOf(val);
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(w - pad.right, y);
+        ctx.stroke();
+        ctx.fillText(val.toFixed(0), 6, y + 4);
+      }
+
+      if (meta.target !== null) {
+        const yT = yOf(meta.target);
+        ctx.save();
+        ctx.setLineDash([5, 5]);
+        ctx.strokeStyle = "#16a34a";
+        ctx.beginPath();
+        ctx.moveTo(pad.left, yT);
+        ctx.lineTo(w - pad.right, yT);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.strokeStyle = "#1a73e8";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      series.forEach((p, idx) => {
+        const x = xOf(p.ts);
+        const y = yOf(p.curr);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      // Pallini sui punti (utile soprattutto con 1-2 campioni)
+      ctx.fillStyle = "#1a73e8";
+      series.forEach((p) => {
+        ctx.beginPath();
+        ctx.arc(xOf(p.ts), yOf(p.curr), 3, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      const totalHours = (t1 - t0) / 3600000;
+      ctx.fillStyle = "#555";
+      ctx.fillText("0h", pad.left, h - 8);
+      ctx.fillText(`+${totalHours.toFixed(1)}h`, w - pad.right - 34, h - 8);
+
+      updateKPIs();
+    }
+
+    function handleLine(line) {
+      if (!line) return;
+
+      if (line.startsWith("HIST_START")) {
+        const incomingRunId = (line.split(":")[1] || "default").trim();
+        batch = { runId: incomingRunId, meta: {}, points: [] };
+        log(`Sync storico avviato (run: ${incomingRunId})...`);
+        return;
+      }
+
+      if (line.startsWith("HIST_META:") && batch) {
+        const [init, target, growth] = line.slice(10).split(",").map(Number);
+        if (Number.isFinite(init)) batch.meta.init = init;
+        if (Number.isFinite(target)) batch.meta.target = target;
+        if (Number.isFinite(growth)) batch.meta.growth = growth;
+        return;
+      }
+
+      if (line.startsWith("H:")) {
+        const [rawTs, rawCurr] = line.slice(2).split(",").map(s => s.trim());
+        if (rawTs === "ts") return;
+        const ts = normalizeTs(rawTs);
+        const curr = Number(rawCurr);
+        if (!Number.isFinite(curr)) return;
+
+        if (batch) {
+          batch.points.push({ ts, curr });
+        } else {
+          mergePoints([{ ts, curr }]);
+          meta.init = series[0].curr;
+          meta.curr = series[series.length - 1].curr;
+          saveState();
+          drawChart();
+        }
+        return;
+      }
+
+      if (line.startsWith("HIST_END")) {
+        if (!batch) return;
+        const expectedStr = line.split(":")[1];
+        const expected = expectedStr !== undefined ? Number(expectedStr) : batch.points.length;
+
+        if (!Number.isFinite(expected) || batch.points.length !== expected) {
+          log(`ERRORE sync: attese ${expected} righe, ricevute ${batch.points.length}. Riprova.`);
+          batch = null;
+          return;
+        }
+
+        if (runId !== null && runId !== batch.runId) {
+          series = [];
+          meta = { init: null, curr: null, target: null, growth: null, closed: false };
+          log(`Nuova lievitazione (${batch.runId}): grafico resettato.`);
+        }
+
+        runId = batch.runId;
+        mergePoints(batch.points);
+
+        meta.init = batch.meta.init ?? (series.length ? series[0].curr : null);
+        meta.curr = series.length ? series[series.length - 1].curr : null;
+        if (batch.meta.target !== undefined) meta.target = batch.meta.target;
+        if (batch.meta.growth !== undefined) meta.growth = batch.meta.growth;
+
+        saveState();
+        drawChart();
+        log(`Storico salvato (${batch.points.length} punti).`);
+        batch = null;
+        return;
+      }
+
+      if (line.startsWith("RUN_CLOSED")) {
+        meta.closed = true;
+        saveState();
+        updateKPIs();
+        log("Sessione chiusa sull'ESP32-S3.");
+        return;
+      }
+
+      if (line.startsWith("DATA:")) {
+        const [init, curr, target, growth] = line.slice(5).split(",").map(Number);
+        if (Number.isFinite(init)) meta.init = init;
+        if (Number.isFinite(curr)) {
+          meta.curr = curr;
+          mergePoints([{ ts: Date.now(), curr }]);
+        }
+        if (Number.isFinite(target)) meta.target = target;
+        if (Number.isFinite(growth)) meta.growth = growth;
+        meta.closed = false;
+        saveState();
+        drawChart();
+        return;
+      }
+
+      log("STAT: " + line);
+    }
+
+    async function sendCmd(cmdText) {
+      if (!wifiChar) return;
+      const payload = new TextEncoder().encode(cmdText);
+      if (wifiChar.properties.writeWithoutResponse) {
+        await wifiChar.writeValueWithoutResponse(payload);
+      } else {
+        await wifiChar.writeValue(payload);
+      }
+    }
+
+    function setControlsConnected(connected) {
+      document.getElementById("btnSend").disabled = !connected;
+      document.getElementById("btnSync").disabled = !connected;
+      document.getElementById("btnDisconnect").disabled = !connected;
+    }
+
     document.getElementById("btnConnect").addEventListener("click", async () => {
       try {
         if (!navigator.bluetooth) {
-          log("ERRORE: Web Bluetooth non disponibile. Usa Chrome su Android o PC in HTTPS/localhost.");
+          log("ERRORE: Web Bluetooth non disponibile.");
           return;
         }
         log("Ricerca LievitoMeter-BLE...");
@@ -72,8 +362,9 @@
 
         device.addEventListener("gattserverdisconnected", () => {
           log("Disconnesso dal dispositivo.");
-          document.getElementById("btnSend").disabled = true;
-          document.getElementById("btnDisconnect").disabled = true;
+          batch = null;
+          rxBuffer = "";
+          setControlsConnected(false);
         });
 
         const server = await device.gatt.connect();
@@ -83,30 +374,43 @@
 
         await statChar.startNotifications();
         statChar.addEventListener("characteristicvaluechanged", (e) => {
-          const text = new TextDecoder().decode(e.target.value);
-          log("STAT: " + text.trim());
+          rxBuffer += new TextDecoder().decode(e.target.value);
+          const lines = rxBuffer.split(/\r?\n/);
+          rxBuffer = lines.pop() ?? "";
+          lines.forEach(l => handleLine(l.trim()));
         });
 
         log("Connesso e notifiche attive.");
-        document.getElementById("btnSend").disabled = false;
-        document.getElementById("btnDisconnect").disabled = false;
+        setControlsConnected(true);
       } catch (err) {
         log("ERRORE: " + err.message);
       }
+    });
+
+    document.getElementById("btnSync").addEventListener("click", async () => {
+      try {
+        await sendCmd("GET_HIST\n");
+        log("Richiesto storico (GET_HIST)...");
+      } catch (err) {
+        log("ERRORE sync: " + err.message);
+      }
+    });
+
+    document.getElementById("btnClear").addEventListener("click", () => {
+      series = [];
+      runId = null;
+      meta = { init: null, curr: null, target: null, growth: null, closed: false };
+      localStorage.removeItem(STORAGE_KEY);
+      drawChart();
+      log("Grafico e cache locale svuotati.");
     });
 
     document.getElementById("btnSend").addEventListener("click", async () => {
       const ssid = document.getElementById("ssid").value.trim();
       const pass = document.getElementById("pass").value;
       if (!ssid || !wifiChar) return;
-
-      const payload = new TextEncoder().encode(`${ssid}|${pass}\n`);
       try {
-        if (wifiChar.properties.writeWithoutResponse) {
-          await wifiChar.writeValueWithoutResponse(payload);
-        } else {
-          await wifiChar.writeValue(payload);
-        }
+        await sendCmd(`${ssid}|${pass}\n`);
         log(`Inviato SSID="${ssid}"...`);
       } catch (err) {
         log("ERRORE scrittura: " + err.message);
@@ -116,6 +420,9 @@
     document.getElementById("btnDisconnect").addEventListener("click", () => {
       if (device && device.gatt.connected) device.gatt.disconnect();
     });
+
+    loadState();
+    drawChart();
   </script>
 </body>
 </html>

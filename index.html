@@ -25,6 +25,9 @@
     .ctrl-grid .inline { display: flex; gap: 0.4rem; align-items: center; margin-top: 0.35rem; }
     .ctrl-grid .inline button { margin-top: 0; width: auto; padding: 0.55rem 0.8rem; flex: 0 0 auto; }
     .badge { display: inline-block; font-size: 0.78rem; font-weight: 700; padding: 0.2rem 0.55rem; border-radius: 999px; background: #e5e7eb; color: #111; margin-bottom: 0.5rem; }
+    .archive-bar { display: none; align-items: center; gap: 0.5rem; margin-top: 0.5rem; padding: 0.45rem 0.6rem; border-radius: 10px; background: #fef3c7; border: 1px solid #fde68a; }
+    .archive-bar .badge { margin-bottom: 0; background: transparent; color: #92400e; padding: 0; flex: 1 1 auto; }
+    .archive-bar button { margin-top: 0; width: auto; padding: 0.45rem 0.7rem; font-size: 0.84rem; }
     .kpi { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; margin-top: 0.85rem; }
     .kpi > div { background: #f1f5ff; padding: 0.6rem 0.7rem; border-radius: 8px; font-size: 0.85rem; }
     .kpi > div.wide { grid-column: 1 / -1; }
@@ -59,6 +62,19 @@
     </div>
 
     <canvas id="chart" width="420" height="220"></canvas>
+
+    <div class="row" style="align-items:center; margin-top:0.65rem;">
+      <select id="csvSelect" disabled style="margin-top:0; flex:1 1 auto;">
+        <option value="">Archivio CSV (nessuna lista)</option>
+      </select>
+      <button id="btnListCsv" type="button" class="sec" disabled style="margin-top:0; width:auto; padding:0.65rem 0.8rem;">Lista</button>
+      <button id="btnLoadCsv" type="button" class="sec" disabled style="margin-top:0; width:auto; padding:0.65rem 0.8rem;">Apri</button>
+    </div>
+
+    <div id="archiveBar" class="archive-bar">
+      <span id="archiveLabel" class="badge">Archivio</span>
+      <button id="btnReturnLive" type="button" class="sec">Torna al live</button>
+    </div>
 
     <h3>Controlli paralleli (BLE)</h3>
     <div class="row">
@@ -116,19 +132,39 @@
     let isSyncing = false;
     let syncTimer = null;
 
-    let runId = null;
-    let meta = {
-      mode: "IDLE",
-      init: null,
-      curr: null,
-      dist: null,
-      durSec: null,
-      target: null,
-      growth: null,
-      rate: 300,
-      closed: false
+    let viewingArchive = false;
+    let pendingArchiveName = null;
+    let archiveSnapshot = {
+      runId: null,
+      meta: {
+        mode: "ARCHIVIO",
+        init: null,
+        curr: null,
+        dist: null,
+        durSec: null,
+        target: null,
+        growth: null,
+        rate: 300,
+        closed: true
+      },
+      series: []
     };
-    let series = [];
+
+    let liveSnapshot = {
+      runId: null,
+      meta: {
+        mode: "IDLE",
+        init: null,
+        curr: null,
+        dist: null,
+        durSec: null,
+        target: null,
+        growth: null,
+        rate: 300,
+        closed: false
+      },
+      series: []
+    };
 
     const targetSelect = document.getElementById("targetSelect");
     for (let tenth = 10; tenth <= 30; tenth++) {
@@ -188,8 +224,8 @@
       try {
         const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
         if (!raw) return;
-        runId = raw.runId ?? null;
-        meta = {
+        liveSnapshot.runId = raw.runId ?? null;
+        liveSnapshot.meta = {
           mode: "IDLE",
           init: null,
           curr: null,
@@ -201,17 +237,21 @@
           closed: false,
           ...(raw.meta || {})
         };
-        series = Array.isArray(raw.points) ? raw.points : [];
-        if (Number.isFinite(meta.target)) syncTargetSelect(meta.target);
-        syncRateSelect(meta.rate);
+        liveSnapshot.series = Array.isArray(raw.points) ? raw.points : [];
+        if (Number.isFinite(liveSnapshot.meta.target)) syncTargetSelect(liveSnapshot.meta.target);
+        syncRateSelect(liveSnapshot.meta.rate);
       } catch (_) {}
     }
 
-    function saveState() {
+    function saveLiveState() {
       try {
         localStorage.setItem(
           STORAGE_KEY,
-          JSON.stringify({ runId, meta, points: series.slice(-400) })
+          JSON.stringify({
+            runId: liveSnapshot.runId,
+            meta: liveSnapshot.meta,
+            points: liveSnapshot.series.slice(-400)
+          })
         );
       } catch (_) {}
     }
@@ -224,12 +264,12 @@
       return Number.isNaN(parsed) ? Date.now() : parsed;
     }
 
-    function mergePoints(incoming) {
-      const map = new Map(series.map(p => [p.ts, p.curr]));
+    function mergeIntoSeries(targetSeries, incoming) {
+      const map = new Map(targetSeries.map(p => [p.ts, p.curr]));
       for (const p of incoming) {
         if (Number.isFinite(p.curr)) map.set(p.ts, p.curr);
       }
-      series = Array.from(map.entries())
+      return Array.from(map.entries())
         .sort((a, b) => a[0] - b[0])
         .map(([ts, curr]) => ({ ts, curr }))
         .slice(-400);
@@ -246,15 +286,38 @@
       return null;
     }
 
+    function getDisplayedSnapshot() {
+      return viewingArchive ? archiveSnapshot : liveSnapshot;
+    }
+
+    function syncArchiveBar() {
+      const bar = document.getElementById("archiveBar");
+      const label = document.getElementById("archiveLabel");
+      if (viewingArchive) {
+        bar.style.display = "flex";
+        const ptCount = archiveSnapshot.series.length;
+        label.textContent = `Archivio: ${archiveSnapshot.runId || "--"} (${ptCount} pt)`;
+      } else {
+        bar.style.display = "none";
+      }
+    }
+
     function syncControlButtons(connected) {
-      const isRunning = meta.mode === "MONITORING" || meta.mode === "RUN" || meta.mode === "ALARM";
+      const isRunning =
+        liveSnapshot.meta.mode === "MONITORING" ||
+        liveSnapshot.meta.mode === "RUN" ||
+        liveSnapshot.meta.mode === "ALARM";
+
       document.getElementById("btnSend").disabled = !connected;
+
       const btnSync = document.getElementById("btnSync");
       btnSync.disabled = !connected || isSyncing;
       btnSync.textContent = isSyncing ? "Sincronizzazione..." : "Aggiorna grafico";
+
       document.getElementById("btnGetState").disabled = !connected;
       document.getElementById("btnDisconnect").disabled = !connected;
       document.getElementById("btnTare").disabled = !connected || isRunning;
+
       targetSelect.disabled = !connected;
       document.getElementById("btnSetTarget").disabled = !connected;
       rateSelect.disabled = !connected;
@@ -265,9 +328,20 @@
       btnRun.textContent = isRunning ? "Stop" : "Avvia";
       btnRun.className = isRunning ? "warn" : "ok";
 
-      const rateMin = Number.isFinite(meta.rate) ? Math.max(1, Math.min(15, Math.round(meta.rate / 60))) : null;
+      const csvSelect = document.getElementById("csvSelect");
+      const hasCsvOptions = [...csvSelect.options].some(o => o.value !== "");
+      document.getElementById("btnListCsv").disabled = !connected || isSyncing;
+      csvSelect.disabled = !connected || !hasCsvOptions;
+      document.getElementById("btnLoadCsv").disabled = !connected || isSyncing || !hasCsvOptions;
+
+      const active = getDisplayedSnapshot();
+      const rateMin = Number.isFinite(active.meta.rate)
+        ? Math.max(1, Math.min(15, Math.round(active.meta.rate / 60)))
+        : null;
       const rateText = rateMin ? ` · ${rateMin} min` : "";
-      document.getElementById("stateBadge").textContent = `Stato: ${meta.mode || "--"}${rateText}`;
+      const modeLabel = viewingArchive ? `ARCHIVIO (${active.runId || "--"})` : (active.meta.mode || "--");
+      document.getElementById("stateBadge").textContent = `Stato: ${modeLabel}${rateText}`;
+      syncArchiveBar();
     }
 
     function setSyncing(active) {
@@ -279,6 +353,7 @@
       if (active) {
         syncTimer = setTimeout(() => {
           setSyncing(false);
+          pendingArchiveName = null;
           log("Timeout sync storico: pulsante riabilitato.");
         }, 20000);
       }
@@ -286,8 +361,8 @@
     }
 
     function updateKPIs() {
-      const { init, curr, dist, durSec, target, growth, closed } = meta;
-      const suffix = closed ? " (chiusa)" : "";
+      const { init, curr, dist, durSec, target, growth, closed } = getDisplayedSnapshot().meta;
+      const suffix = viewingArchive ? " (archivio)" : (closed ? " (chiusa)" : "");
       const initStr = Number.isFinite(init) ? init.toFixed(1) : "--";
       const currStr = Number.isFinite(curr) ? curr.toFixed(1) : "--";
       document.getElementById("kInitCurr").textContent = `${initStr} / ${currStr} mm${suffix}`;
@@ -295,7 +370,9 @@
       document.getElementById("kDur").textContent = formatDuration(durSec);
 
       const targetMm = resolveTargetMm(init, target, growth);
-      const growthMm = (Number.isFinite(init) && Number.isFinite(curr)) ? (curr - init) : (Number.isFinite(growth) ? growth : null);
+      const growthMm = (Number.isFinite(init) && Number.isFinite(curr))
+        ? (curr - init)
+        : (Number.isFinite(growth) ? growth : null);
 
       const targetLabel = targetMm !== null
         ? `${targetMm.toFixed(1)} mm`
@@ -320,30 +397,40 @@
       const h = canvas.height;
       const pad = { top: 18, right: 16, bottom: 26, left: 42 };
 
+      const snap = getDisplayedSnapshot();
+      const pts = snap.series;
+      const m = snap.meta;
+
       ctx.clearRect(0, 0, w, h);
 
-      if (!series.length) {
+      if (!pts.length) {
         ctx.fillStyle = "#666";
         ctx.font = "13px system-ui, sans-serif";
-        ctx.fillText("Nessun dato. Connetti e premi Aggiorna grafico.", 22, h / 2);
+        ctx.fillText(
+          viewingArchive
+            ? "Archivio vuoto o in caricamento..."
+            : "Nessun dato. Connetti e premi Aggiorna grafico.",
+          22,
+          h / 2
+        );
         updateKPIs();
         return;
       }
 
-      const targetMm = resolveTargetMm(meta.init, meta.target, meta.growth);
-      const values = series.map(p => p.curr);
-      if (Number.isFinite(meta.init)) values.push(meta.init);
+      const targetMm = resolveTargetMm(m.init, m.target, m.growth);
+      const values = pts.map(p => p.curr);
+      if (Number.isFinite(m.init)) values.push(m.init);
       if (targetMm !== null) values.push(targetMm);
 
       const minY = Math.min(...values) - 2;
       const maxY = Math.max(...values) + 2;
       const spanY = Math.max(1, maxY - minY);
 
-      const t0 = series[0].ts;
-      const t1 = series[series.length - 1].ts;
+      const t0 = pts[0].ts;
+      const t1 = pts[pts.length - 1].ts;
       const spanT = Math.max(1, t1 - t0);
 
-      const xOf = (ts) => series.length === 1
+      const xOf = (ts) => pts.length === 1
         ? (pad.left + (w - pad.right)) / 2
         : pad.left + ((ts - t0) / spanT) * (w - pad.left - pad.right);
       const yOf = (val) => h - pad.bottom - ((val - minY) / spanY) * (h - pad.top - pad.bottom);
@@ -374,10 +461,10 @@
         ctx.restore();
       }
 
-      ctx.strokeStyle = "#1a73e8";
+      ctx.strokeStyle = viewingArchive ? "#d97706" : "#1a73e8";
       ctx.lineWidth = 2.5;
       ctx.beginPath();
-      series.forEach((p, idx) => {
+      pts.forEach((p, idx) => {
         const x = xOf(p.ts);
         const y = yOf(p.curr);
         if (idx === 0) ctx.moveTo(x, y);
@@ -385,8 +472,8 @@
       });
       ctx.stroke();
 
-      ctx.fillStyle = "#1a73e8";
-      series.forEach((p) => {
+      ctx.fillStyle = viewingArchive ? "#d97706" : "#1a73e8";
+      pts.forEach((p) => {
         ctx.beginPath();
         ctx.arc(xOf(p.ts), yOf(p.curr), 3, 0, Math.PI * 2);
         ctx.fill();
@@ -401,44 +488,95 @@
     }
 
     function applyStatePayload(rawPayload) {
+      const m = liveSnapshot.meta;
       const tokens = rawPayload.split(",");
       if (tokens[0] && !tokens[0].includes("=")) {
-        meta.mode = tokens[0].trim();
+        m.mode = tokens[0].trim();
       }
       for (const part of tokens) {
         const [k, v] = part.split("=").map(s => s.trim());
         if (!k || v === undefined) continue;
         if (k === "state" || k === "mode") {
-          meta.mode = v;
+          m.mode = v;
           continue;
         }
         const num = Number(v);
         if (!Number.isFinite(num)) continue;
-        if (k === "init") meta.init = num;
-        else if (k === "curr") meta.curr = num;
-        else if (k === "dist") meta.dist = num;
-        else if (k === "dur") meta.durSec = num;
+        if (k === "init") m.init = num;
+        else if (k === "curr") m.curr = num;
+        else if (k === "dist") m.dist = num;
+        else if (k === "dur") m.durSec = num;
         else if (k === "target") {
-          meta.target = num;
+          m.target = num;
           syncTargetSelect(num);
-        } else if (k === "growth") meta.growth = num;
+        } else if (k === "growth") m.growth = num;
         else if (k === "rate") {
-          meta.rate = num;
+          m.rate = num;
           syncRateSelect(num);
         }
       }
-      saveState();
+      saveLiveState();
+      if (!viewingArchive) drawChart();
+      else syncControlButtons(Boolean(device && device.gatt && device.gatt.connected));
+    }
+
+    function populateCsvSelect(rawList) {
+      const sel = document.getElementById("csvSelect");
+      const prevVal = sel.value;
+      const items = rawList
+        ? rawList.split(",").map(s => s.trim()).filter(Boolean)
+        : [];
+
+      sel.innerHTML = "";
+      if (!items.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "Nessun CSV su FFat";
+        sel.appendChild(opt);
+      } else {
+        for (const name of items) {
+          const opt = document.createElement("option");
+          opt.value = name;
+          opt.textContent = name;
+          sel.appendChild(opt);
+        }
+        if (items.includes(prevVal)) sel.value = prevVal;
+      }
+      syncControlButtons(Boolean(device && device.gatt && device.gatt.connected));
+    }
+
+    function returnToLiveView(refreshFromBle = true) {
+      viewingArchive = false;
+      pendingArchiveName = null;
       drawChart();
+      if (refreshFromBle && device && device.gatt && device.gatt.connected && !isSyncing) {
+        setSyncing(true);
+        sendCmd("GET_HIST\n")
+          .then(() => log("Ripristinato live: sincronizzazione storico in corso..."))
+          .catch(() => setSyncing(false));
+      }
     }
 
     function handleLine(line) {
       if (!line) return;
 
+      if (line.startsWith("CSV_LIST:")) {
+        populateCsvSelect(line.slice(9).trim());
+        return;
+      }
+
       if (line.startsWith("HIST_START")) {
         const incomingRunId = (line.split(":")[1] || "default").trim();
-        batch = { runId: incomingRunId, meta: {}, points: [] };
+        const isArchiveBatch = Boolean(pendingArchiveName && incomingRunId === pendingArchiveName);
+        batch = {
+          runId: incomingRunId,
+          isArchive: isArchiveBatch,
+          meta: {},
+          points: []
+        };
+        pendingArchiveName = null;
         setSyncing(true);
-        log(`Sync storico avviato (run: ${incomingRunId})...`);
+        log(`Sync ${isArchiveBatch ? "archivio" : "storico"} avviato (${incomingRunId})...`);
         return;
       }
 
@@ -460,11 +598,11 @@
         if (batch) {
           batch.points.push({ ts, curr });
         } else {
-          mergePoints([{ ts, curr }]);
-          meta.init = series[0].curr;
-          meta.curr = series[series.length - 1].curr;
-          saveState();
-          drawChart();
+          liveSnapshot.series = mergeIntoSeries(liveSnapshot.series, [{ ts, curr }]);
+          liveSnapshot.meta.init = liveSnapshot.series[0].curr;
+          liveSnapshot.meta.curr = liveSnapshot.series[liveSnapshot.series.length - 1].curr;
+          saveLiveState();
+          if (!viewingArchive) drawChart();
         }
         return;
       }
@@ -484,49 +622,76 @@
           return;
         }
 
-        if (runId !== null && runId !== batch.runId) {
-          series = [];
-          meta = {
-            mode: meta.mode,
-            init: null,
-            curr: null,
-            dist: meta.dist,
-            durSec: null,
-            target: null,
-            growth: null,
-            rate: meta.rate,
-            closed: false
+        if (batch.isArchive) {
+          const pts = mergeIntoSeries([], batch.points);
+          const initVal = batch.meta.init ?? (pts.length ? pts[0].curr : null);
+          const currVal = pts.length ? pts[pts.length - 1].curr : null;
+          const durSec = pts.length >= 2 ? (pts[pts.length - 1].ts - pts[0].ts) / 1000 : null;
+
+          archiveSnapshot = {
+            runId: batch.runId,
+            meta: {
+              mode: "ARCHIVIO",
+              init: initVal,
+              curr: currVal,
+              dist: null,
+              durSec,
+              target: batch.meta.target ?? liveSnapshot.meta.target,
+              growth: batch.meta.growth ?? null,
+              rate: liveSnapshot.meta.rate,
+              closed: true
+            },
+            series: pts
           };
-          log(`Nuova lievitazione (${batch.runId}): grafico resettato.`);
+          viewingArchive = true;
+          drawChart();
+          log(`Archivio ${batch.runId} caricato (${pts.length} punti).`);
+        } else {
+          if (liveSnapshot.runId !== null && liveSnapshot.runId !== batch.runId) {
+            liveSnapshot.series = [];
+            liveSnapshot.meta = {
+              mode: liveSnapshot.meta.mode,
+              init: null,
+              curr: null,
+              dist: liveSnapshot.meta.dist,
+              durSec: null,
+              target: null,
+              growth: null,
+              rate: liveSnapshot.meta.rate,
+              closed: false
+            };
+            log(`Nuova lievitazione (${batch.runId}): grafico live resettato.`);
+          }
+
+          liveSnapshot.runId = batch.runId;
+          liveSnapshot.series = mergeIntoSeries(liveSnapshot.series, batch.points);
+          liveSnapshot.meta.init = batch.meta.init ?? (liveSnapshot.series.length ? liveSnapshot.series[0].curr : null);
+          liveSnapshot.meta.curr = liveSnapshot.series.length ? liveSnapshot.series[liveSnapshot.series.length - 1].curr : null;
+          if (batch.meta.target !== undefined) liveSnapshot.meta.target = batch.meta.target;
+          if (batch.meta.growth !== undefined) liveSnapshot.meta.growth = batch.meta.growth;
+
+          saveLiveState();
+          if (!viewingArchive) drawChart();
+          log(`Storico live salvato (${batch.points.length} punti).`);
         }
 
-        runId = batch.runId;
-        mergePoints(batch.points);
-
-        meta.init = batch.meta.init ?? (series.length ? series[0].curr : null);
-        meta.curr = series.length ? series[series.length - 1].curr : null;
-        if (batch.meta.target !== undefined) meta.target = batch.meta.target;
-        if (batch.meta.growth !== undefined) meta.growth = batch.meta.growth;
-
-        saveState();
-        drawChart();
-        log(`Storico salvato (${batch.points.length} punti).`);
         batch = null;
         setSyncing(false);
         return;
       }
 
-      if (line.startsWith("ERR:NO_HIST_OR_BUSY")) {
+      if (line.startsWith("ERR:NO_HIST_OR_BUSY") || line.startsWith("ERR:CSV_NOT_FOUND") || line.startsWith("ERR:CSV_NAME")) {
+        pendingArchiveName = null;
         setSyncing(false);
         log("STAT: " + line);
         return;
       }
 
       if (line.startsWith("RUN_CLOSED")) {
-        meta.closed = true;
-        meta.mode = "IDLE";
-        saveState();
-        updateKPIs();
+        liveSnapshot.meta.closed = true;
+        liveSnapshot.meta.mode = "IDLE";
+        saveLiveState();
+        if (!viewingArchive) updateKPIs();
         log("Sessione chiusa sull'ESP32-S3.");
         return;
       }
@@ -539,10 +704,10 @@
       if (line.startsWith("OK:TARGET:")) {
         const val = Number(line.slice(10).trim());
         if (Number.isFinite(val)) {
-          meta.target = val;
+          liveSnapshot.meta.target = val;
           syncTargetSelect(val);
-          saveState();
-          drawChart();
+          saveLiveState();
+          if (!viewingArchive) drawChart();
         }
         log(line);
         return;
@@ -551,10 +716,10 @@
       if (line.startsWith("OK:RATE:")) {
         const val = Number(line.slice(8).trim());
         if (Number.isFinite(val)) {
-          meta.rate = val;
+          liveSnapshot.meta.rate = val;
           syncRateSelect(val);
-          saveState();
-          updateKPIs();
+          saveLiveState();
+          if (!viewingArchive) updateKPIs();
         }
         log(line);
         return;
@@ -562,16 +727,16 @@
 
       if (line.startsWith("DATA:")) {
         const [init, curr, target, growth] = line.slice(5).split(",").map(Number);
-        if (Number.isFinite(init)) meta.init = init;
+        if (Number.isFinite(init)) liveSnapshot.meta.init = init;
         if (Number.isFinite(curr)) {
-          meta.curr = curr;
-          mergePoints([{ ts: Date.now(), curr }]);
+          liveSnapshot.meta.curr = curr;
+          liveSnapshot.series = mergeIntoSeries(liveSnapshot.series, [{ ts: Date.now(), curr }]);
         }
-        if (Number.isFinite(target)) meta.target = target;
-        if (Number.isFinite(growth)) meta.growth = growth;
-        meta.closed = false;
-        saveState();
-        drawChart();
+        if (Number.isFinite(target)) liveSnapshot.meta.target = target;
+        if (Number.isFinite(growth)) liveSnapshot.meta.growth = growth;
+        liveSnapshot.meta.closed = false;
+        saveLiveState();
+        if (!viewingArchive) drawChart();
         return;
       }
 
@@ -603,6 +768,7 @@
         device.addEventListener("gattserverdisconnected", () => {
           log("Disconnesso dal dispositivo.");
           batch = null;
+          pendingArchiveName = null;
           rxBuffer = "";
           setSyncing(false);
           syncControlButtons(false);
@@ -633,6 +799,8 @@
           setSyncing(false);
           log("ERRORE sync iniziale: " + err.message);
         }
+        await new Promise((r) => setTimeout(r, 250));
+        await sendCmd("LIST_CSV\n");
       } catch (err) {
         setSyncing(false);
         log("ERRORE: " + err.message);
@@ -649,6 +817,35 @@
         setSyncing(false);
         log("ERRORE sync: " + err.message);
       }
+    });
+
+    document.getElementById("btnListCsv").addEventListener("click", async () => {
+      if (isSyncing) return;
+      try {
+        await sendCmd("LIST_CSV\n");
+        log("Richiesta lista CSV...");
+      } catch (err) {
+        log("ERRORE LIST_CSV: " + err.message);
+      }
+    });
+
+    document.getElementById("btnLoadCsv").addEventListener("click", async () => {
+      const name = document.getElementById("csvSelect").value;
+      if (!name || isSyncing) return;
+      pendingArchiveName = name;
+      setSyncing(true);
+      try {
+        await sendCmd(`GET_CSV:${name}\n`);
+        log(`Caricamento archivio ${name}...`);
+      } catch (err) {
+        pendingArchiveName = null;
+        setSyncing(false);
+        log("ERRORE GET_CSV: " + err.message);
+      }
+    });
+
+    document.getElementById("btnReturnLive").addEventListener("click", () => {
+      returnToLiveView(true);
     });
 
     document.getElementById("btnGetState").addEventListener("click", async () => {
@@ -670,7 +867,10 @@
     });
 
     document.getElementById("btnToggleRun").addEventListener("click", async () => {
-      const isRunning = meta.mode === "MONITORING" || meta.mode === "RUN" || meta.mode === "ALARM";
+      const isRunning =
+        liveSnapshot.meta.mode === "MONITORING" ||
+        liveSnapshot.meta.mode === "RUN" ||
+        liveSnapshot.meta.mode === "ALARM";
       const cmd = isRunning ? "STOP" : "START";
       try {
         await sendCmd(`${cmd}\n`);
@@ -701,17 +901,23 @@
     });
 
     document.getElementById("btnClear").addEventListener("click", () => {
-      series = [];
-      runId = null;
-      meta = {
-        mode: meta.mode,
+      if (viewingArchive) {
+        archiveSnapshot.series = [];
+        drawChart();
+        log("Vista archivio svuotata.");
+        return;
+      }
+      liveSnapshot.series = [];
+      liveSnapshot.runId = null;
+      liveSnapshot.meta = {
+        mode: liveSnapshot.meta.mode,
         init: null,
         curr: null,
-        dist: meta.dist,
+        dist: liveSnapshot.meta.dist,
         durSec: null,
         target: null,
         growth: null,
-        rate: meta.rate,
+        rate: liveSnapshot.meta.rate,
         closed: false
       };
       localStorage.removeItem(STORAGE_KEY);

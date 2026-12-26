@@ -1,4 +1,3 @@
-
 <!doctype html>
 <html lang="it">
 <head>
@@ -54,6 +53,8 @@
     <div class="kpi">
       <div>Iniziale / Attuale<span id="kInitCurr">-- / -- mm</span></div>
       <div>Target / Crescita<span id="kTargetGrowth">-- / --</span></div>
+      <div>Distanza ToF<span id="kDist">-- mm</span></div>
+      <div>Durata<span id="kDur">--</span></div>
       <div class="wide">Avanzamento<span id="kProg">-- %</span></div>
     </div>
 
@@ -80,15 +81,9 @@
       </div>
 
       <div>
-        <label for="rateSelect">Sample rate</label>
+        <label for="rateSelect">Sample rate (1–15 min)</label>
         <div class="inline">
-          <select id="rateSelect" disabled>
-            <option value="10">10 s</option>
-            <option value="30">30 s</option>
-            <option value="60" selected>60 s</option>
-            <option value="120">120 s</option>
-            <option value="300">300 s</option>
-          </select>
+          <select id="rateSelect" disabled></select>
           <button id="btnSetRate" type="button" class="sec" disabled>OK</button>
         </div>
       </div>
@@ -125,8 +120,27 @@
     let batch = null;
 
     let runId = null;
-    let meta = { mode: "IDLE", init: null, curr: null, target: null, growth: null, rate: null, closed: false };
+    let meta = {
+      mode: "IDLE",
+      init: null,
+      curr: null,
+      dist: null,
+      durSec: null,
+      target: null,
+      growth: null,
+      rate: 300,
+      closed: false
+    };
     let series = [];
+
+    const rateSelect = document.getElementById("rateSelect");
+    for (let m = 1; m <= 15; m++) {
+      const opt = document.createElement("option");
+      opt.value = String(m * 60);
+      opt.textContent = `${m} min`;
+      if (m === 5) opt.selected = true;
+      rateSelect.appendChild(opt);
+    }
 
     const logEl = document.getElementById("log");
     const log = (msg) => {
@@ -134,13 +148,45 @@
       logEl.scrollTop = logEl.scrollHeight;
     };
 
+    function formatDuration(sec) {
+      if (!Number.isFinite(sec) || sec < 0) return "--";
+      const totalSec = Math.floor(sec);
+      const h = Math.floor(totalSec / 3600);
+      const m = Math.floor((totalSec % 3600) / 60);
+      const s = totalSec % 60;
+      if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+      if (m > 0) return `${m}m ${String(s).padStart(2, "0")}s`;
+      return `${s}s`;
+    }
+
+    function syncRateSelect(rateSec) {
+      if (!Number.isFinite(rateSec) || rateSec <= 0) return;
+      const mins = Math.max(1, Math.min(15, Math.round(rateSec / 60)));
+      const targetSec = mins * 60;
+      if ([...rateSelect.options].some(o => Number(o.value) === targetSec)) {
+        rateSelect.value = String(targetSec);
+      }
+    }
+
     function loadState() {
       try {
         const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
         if (!raw) return;
         runId = raw.runId ?? null;
-        meta = { mode: "IDLE", init: null, curr: null, target: null, growth: null, rate: null, closed: false, ...(raw.meta || {}) };
+        meta = {
+          mode: "IDLE",
+          init: null,
+          curr: null,
+          dist: null,
+          durSec: null,
+          target: null,
+          growth: null,
+          rate: 300,
+          closed: false,
+          ...(raw.meta || {})
+        };
         series = Array.isArray(raw.points) ? raw.points : [];
+        syncRateSelect(meta.rate);
       } catch (_) {}
     }
 
@@ -192,7 +238,7 @@
       document.getElementById("btnTare").disabled = !connected || isRunning;
       document.getElementById("targetSelect").disabled = !connected;
       document.getElementById("btnSetTarget").disabled = !connected;
-      document.getElementById("rateSelect").disabled = !connected;
+      rateSelect.disabled = !connected;
       document.getElementById("btnSetRate").disabled = !connected;
 
       const btnRun = document.getElementById("btnToggleRun");
@@ -200,16 +246,19 @@
       btnRun.textContent = isRunning ? "Stop" : "Avvia";
       btnRun.className = isRunning ? "warn" : "ok";
 
-      const rateText = Number.isFinite(meta.rate) ? ` · ${meta.rate}s` : "";
+      const rateMin = Number.isFinite(meta.rate) ? Math.max(1, Math.min(15, Math.round(meta.rate / 60))) : null;
+      const rateText = rateMin ? ` · ${rateMin} min` : "";
       document.getElementById("stateBadge").textContent = `Stato: ${meta.mode || "--"}${rateText}`;
     }
 
     function updateKPIs() {
-      const { init, curr, target, growth, closed } = meta;
+      const { init, curr, dist, durSec, target, growth, closed } = meta;
       const suffix = closed ? " (chiusa)" : "";
       const initStr = Number.isFinite(init) ? init.toFixed(1) : "--";
       const currStr = Number.isFinite(curr) ? curr.toFixed(1) : "--";
       document.getElementById("kInitCurr").textContent = `${initStr} / ${currStr} mm${suffix}`;
+      document.getElementById("kDist").textContent = Number.isFinite(dist) ? `${dist.toFixed(1)} mm` : "-- mm";
+      document.getElementById("kDur").textContent = formatDuration(durSec);
 
       const targetMm = resolveTargetMm(init, target, growth);
       const growthMm = (Number.isFinite(init) && Number.isFinite(curr)) ? (curr - init) : (Number.isFinite(growth) ? growth : null);
@@ -333,6 +382,8 @@
         if (!Number.isFinite(num)) continue;
         if (k === "init") meta.init = num;
         else if (k === "curr") meta.curr = num;
+        else if (k === "dist") meta.dist = num;
+        else if (k === "dur") meta.durSec = num;
         else if (k === "target") {
           meta.target = num;
           const sel = document.getElementById("targetSelect");
@@ -340,8 +391,7 @@
         } else if (k === "growth") meta.growth = num;
         else if (k === "rate") {
           meta.rate = num;
-          const sel = document.getElementById("rateSelect");
-          if ([...sel.options].some(o => Number(o.value) === num)) sel.value = String(num);
+          syncRateSelect(num);
         }
       }
       saveState();
@@ -398,7 +448,17 @@
 
         if (runId !== null && runId !== batch.runId) {
           series = [];
-          meta = { mode: meta.mode, init: null, curr: null, target: null, growth: null, rate: meta.rate, closed: false };
+          meta = {
+            mode: meta.mode,
+            init: null,
+            curr: null,
+            dist: meta.dist,
+            durSec: null,
+            target: null,
+            growth: null,
+            rate: meta.rate,
+            closed: false
+          };
           log(`Nuova lievitazione (${batch.runId}): grafico resettato.`);
         }
 
@@ -446,6 +506,7 @@
         const val = Number(line.slice(8).trim());
         if (Number.isFinite(val)) {
           meta.rate = val;
+          syncRateSelect(val);
           saveState();
           updateKPIs();
         }
@@ -570,7 +631,7 @@
     });
 
     document.getElementById("btnSetRate").addEventListener("click", async () => {
-      const val = document.getElementById("rateSelect").value;
+      const val = rateSelect.value;
       try {
         await sendCmd(`SET_RATE:${val}\n`);
         log(`Inviato SET_RATE:${val}...`);
@@ -582,7 +643,17 @@
     document.getElementById("btnClear").addEventListener("click", () => {
       series = [];
       runId = null;
-      meta = { mode: meta.mode, init: null, curr: null, target: null, growth: null, rate: meta.rate, closed: false };
+      meta = {
+        mode: meta.mode,
+        init: null,
+        curr: null,
+        dist: meta.dist,
+        durSec: null,
+        target: null,
+        growth: null,
+        rate: meta.rate,
+        closed: false
+      };
       localStorage.removeItem(STORAGE_KEY);
       drawChart();
       log("Grafico e cache locale svuotati.");

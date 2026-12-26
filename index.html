@@ -113,6 +113,8 @@
     let device, wifiChar, statChar;
     let rxBuffer = "";
     let batch = null;
+    let isSyncing = false;
+    let syncTimer = null;
 
     let runId = null;
     let meta = {
@@ -247,7 +249,9 @@
     function syncControlButtons(connected) {
       const isRunning = meta.mode === "MONITORING" || meta.mode === "RUN" || meta.mode === "ALARM";
       document.getElementById("btnSend").disabled = !connected;
-      document.getElementById("btnSync").disabled = !connected;
+      const btnSync = document.getElementById("btnSync");
+      btnSync.disabled = !connected || isSyncing;
+      btnSync.textContent = isSyncing ? "Sincronizzazione..." : "Aggiorna grafico";
       document.getElementById("btnGetState").disabled = !connected;
       document.getElementById("btnDisconnect").disabled = !connected;
       document.getElementById("btnTare").disabled = !connected || isRunning;
@@ -264,6 +268,21 @@
       const rateMin = Number.isFinite(meta.rate) ? Math.max(1, Math.min(15, Math.round(meta.rate / 60))) : null;
       const rateText = rateMin ? ` · ${rateMin} min` : "";
       document.getElementById("stateBadge").textContent = `Stato: ${meta.mode || "--"}${rateText}`;
+    }
+
+    function setSyncing(active) {
+      isSyncing = active;
+      if (syncTimer) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+      }
+      if (active) {
+        syncTimer = setTimeout(() => {
+          setSyncing(false);
+          log("Timeout sync storico: pulsante riabilitato.");
+        }, 20000);
+      }
+      syncControlButtons(Boolean(device && device.gatt && device.gatt.connected));
     }
 
     function updateKPIs() {
@@ -418,6 +437,7 @@
       if (line.startsWith("HIST_START")) {
         const incomingRunId = (line.split(":")[1] || "default").trim();
         batch = { runId: incomingRunId, meta: {}, points: [] };
+        setSyncing(true);
         log(`Sync storico avviato (run: ${incomingRunId})...`);
         return;
       }
@@ -450,13 +470,17 @@
       }
 
       if (line.startsWith("HIST_END")) {
-        if (!batch) return;
+        if (!batch) {
+          setSyncing(false);
+          return;
+        }
         const expectedStr = line.split(":")[1];
         const expected = expectedStr !== undefined ? Number(expectedStr) : batch.points.length;
 
         if (!Number.isFinite(expected) || batch.points.length !== expected) {
           log(`ERRORE sync: attese ${expected} righe, ricevute ${batch.points.length}. Riprova.`);
           batch = null;
+          setSyncing(false);
           return;
         }
 
@@ -488,6 +512,13 @@
         drawChart();
         log(`Storico salvato (${batch.points.length} punti).`);
         batch = null;
+        setSyncing(false);
+        return;
+      }
+
+      if (line.startsWith("ERR:NO_HIST_OR_BUSY")) {
+        setSyncing(false);
+        log("STAT: " + line);
         return;
       }
 
@@ -573,6 +604,7 @@
           log("Disconnesso dal dispositivo.");
           batch = null;
           rxBuffer = "";
+          setSyncing(false);
           syncControlButtons(false);
         });
 
@@ -592,16 +624,29 @@
         log("Connesso e notifiche attive.");
         syncControlButtons(true);
         await sendCmd("GET_STATE\n");
+        await new Promise((r) => setTimeout(r, 250));
+        setSyncing(true);
+        try {
+          await sendCmd("GET_HIST\n");
+          log("Sync iniziale automatico avviato...");
+        } catch (err) {
+          setSyncing(false);
+          log("ERRORE sync iniziale: " + err.message);
+        }
       } catch (err) {
+        setSyncing(false);
         log("ERRORE: " + err.message);
       }
     });
 
     document.getElementById("btnSync").addEventListener("click", async () => {
+      if (isSyncing) return;
+      setSyncing(true);
       try {
         await sendCmd("GET_HIST\n");
         log("Richiesto storico (GET_HIST)...");
       } catch (err) {
+        setSyncing(false);
         log("ERRORE sync: " + err.message);
       }
     });

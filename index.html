@@ -68,14 +68,9 @@
 
     <div class="ctrl-grid">
       <div>
-        <label for="targetSelect">Target crescita</label>
+        <label for="targetSelect">Target crescita (1.0–3.0x)</label>
         <div class="inline">
-          <select id="targetSelect" disabled>
-            <option value="1.5">1.5x</option>
-            <option value="2.0" selected>2.0x</option>
-            <option value="2.5">2.5x</option>
-            <option value="3.0">3.0x</option>
-          </select>
+          <select id="targetSelect" disabled></select>
           <button id="btnSetTarget" type="button" class="sec" disabled>OK</button>
         </div>
       </div>
@@ -133,6 +128,16 @@
     };
     let series = [];
 
+    const targetSelect = document.getElementById("targetSelect");
+    for (let tenth = 10; tenth <= 30; tenth++) {
+      const val = (tenth / 10).toFixed(1);
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = `${val}x`;
+      if (val === "2.0") opt.selected = true;
+      targetSelect.appendChild(opt);
+    }
+
     const rateSelect = document.getElementById("rateSelect");
     for (let m = 1; m <= 15; m++) {
       const opt = document.createElement("option");
@@ -157,6 +162,15 @@
       if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
       if (m > 0) return `${m}m ${String(s).padStart(2, "0")}s`;
       return `${s}s`;
+    }
+
+    function syncTargetSelect(targetVal) {
+      if (!Number.isFinite(targetVal)) return;
+      const clamped = Math.max(1.0, Math.min(3.0, targetVal));
+      const match = [...targetSelect.options].find(
+        (o) => Math.abs(Number(o.value) - clamped) < 0.05
+      );
+      if (match) targetSelect.value = match.value;
     }
 
     function syncRateSelect(rateSec) {
@@ -186,6 +200,7 @@
           ...(raw.meta || {})
         };
         series = Array.isArray(raw.points) ? raw.points : [];
+        if (Number.isFinite(meta.target)) syncTargetSelect(meta.target);
         syncRateSelect(meta.rate);
       } catch (_) {}
     }
@@ -236,7 +251,7 @@
       document.getElementById("btnGetState").disabled = !connected;
       document.getElementById("btnDisconnect").disabled = !connected;
       document.getElementById("btnTare").disabled = !connected || isRunning;
-      document.getElementById("targetSelect").disabled = !connected;
+      targetSelect.disabled = !connected;
       document.getElementById("btnSetTarget").disabled = !connected;
       rateSelect.disabled = !connected;
       document.getElementById("btnSetRate").disabled = !connected;
@@ -386,8 +401,7 @@
         else if (k === "dur") meta.durSec = num;
         else if (k === "target") {
           meta.target = num;
-          const sel = document.getElementById("targetSelect");
-          if ([...sel.options].some(o => Number(o.value) === num)) sel.value = String(num);
+          syncTargetSelect(num);
         } else if (k === "growth") meta.growth = num;
         else if (k === "rate") {
           meta.rate = num;
@@ -495,6 +509,7 @@
         const val = Number(line.slice(10).trim());
         if (Number.isFinite(val)) {
           meta.target = val;
+          syncTargetSelect(val);
           saveState();
           drawChart();
         }
@@ -621,7 +636,7 @@
     });
 
     document.getElementById("btnSetTarget").addEventListener("click", async () => {
-      const val = document.getElementById("targetSelect").value;
+      const val = targetSelect.value;
       try {
         await sendCmd(`SET_TARGET:${val}\n`);
         log(`Inviato SET_TARGET:${val}...`);

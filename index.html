@@ -19,6 +19,9 @@
     button.ok { background: #16a34a; color: #fff; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
     .row { display: flex; gap: 0.5rem; }
+    .pwd-wrap { display: flex; gap: 0.45rem; align-items: center; margin-top: 0.3rem; }
+    .pwd-wrap input { margin-top: 0; flex: 1 1 auto; }
+    .pwd-wrap button { margin-top: 0; width: auto; padding: 0.65rem 0.85rem; flex: 0 0 auto; }
     .ctrl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; margin-top: 0.4rem; }
     .ctrl-grid > div { background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 10px; padding: 0.6rem 0.7rem; }
     .ctrl-grid label { margin-top: 0; font-size: 0.8rem; color: #4b5563; }
@@ -67,8 +70,9 @@
       <select id="csvSelect" disabled style="margin-top:0; flex:1 1 auto;">
         <option value="">Archivio CSV (nessuna lista)</option>
       </select>
-      <button id="btnListCsv" type="button" class="sec" disabled style="margin-top:0; width:auto; padding:0.65rem 0.8rem;">Lista</button>
-      <button id="btnLoadCsv" type="button" class="sec" disabled style="margin-top:0; width:auto; padding:0.65rem 0.8rem;">Apri</button>
+      <button id="btnListCsv" type="button" class="sec" disabled style="margin-top:0; width:auto; padding:0.65rem 0.75rem;">Lista</button>
+      <button id="btnLoadCsv" type="button" class="sec" disabled style="margin-top:0; width:auto; padding:0.65rem 0.75rem;">Apri</button>
+      <button id="btnDeleteCsv" type="button" class="warn" disabled style="margin-top:0; width:auto; padding:0.65rem 0.75rem;">Elimina</button>
     </div>
 
     <div id="archiveBar" class="archive-bar">
@@ -76,10 +80,10 @@
       <button id="btnReturnLive" type="button" class="sec">Torna al live</button>
     </div>
 
-    <h3>Controlli paralleli (BLE)</h3>
+    <h3>Controlli (speculari al display)</h3>
     <div class="row">
-      <button id="btnTare" type="button" class="sec" disabled>Tara</button>
-      <button id="btnToggleRun" type="button" class="ok" disabled>Avvia</button>
+      <button id="btnCycleAction" type="button" class="sec" disabled>Tara</button>
+      <button id="btnStopCycle" type="button" class="warn" disabled>Arresta</button>
     </div>
 
     <div class="ctrl-grid">
@@ -106,7 +110,10 @@
     <input id="ssid" type="text" placeholder="Nome rete Wi-Fi" autocomplete="off" />
 
     <label for="pass">Password Wi-Fi</label>
-    <input id="pass" type="password" placeholder="Password" autocomplete="off" />
+    <div class="pwd-wrap">
+      <input id="pass" type="password" placeholder="Password" autocomplete="off" />
+      <button id="btnTogglePass" type="button" class="sec" aria-pressed="false">Mostra</button>
+    </div>
 
     <button id="btnSend" type="button" disabled>Invia credenziali</button>
 
@@ -184,6 +191,9 @@
       if (m === 5) opt.selected = true;
       rateSelect.appendChild(opt);
     }
+
+    const passInput = document.getElementById("pass");
+    const btnTogglePass = document.getElementById("btnTogglePass");
 
     const logEl = document.getElementById("log");
     const log = (msg) => {
@@ -303,10 +313,9 @@
     }
 
     function syncControlButtons(connected) {
-      const isRunning =
-        liveSnapshot.meta.mode === "MONITORING" ||
-        liveSnapshot.meta.mode === "RUN" ||
-        liveSnapshot.meta.mode === "ALARM";
+      const mode = liveSnapshot.meta.mode;
+      const isRunning = mode === "MONITORING" || mode === "RUN" || mode === "ALARM";
+      const isTared = mode === "TARED";
 
       document.getElementById("btnSend").disabled = !connected;
 
@@ -316,23 +325,34 @@
 
       document.getElementById("btnGetState").disabled = !connected;
       document.getElementById("btnDisconnect").disabled = !connected;
-      document.getElementById("btnTare").disabled = !connected || isRunning;
+
+      const btnCycle = document.getElementById("btnCycleAction");
+      const btnStop = document.getElementById("btnStopCycle");
+      btnCycle.disabled = !connected || isSyncing;
+      btnStop.disabled = !connected || isSyncing || (!isRunning && !isTared);
+
+      if (isRunning) {
+        btnCycle.textContent = "Arresta lievitazione";
+        btnCycle.className = "warn";
+      } else if (isTared) {
+        btnCycle.textContent = "Avvia lievitazione";
+        btnCycle.className = "ok";
+      } else {
+        btnCycle.textContent = "Tara";
+        btnCycle.className = "sec";
+      }
 
       targetSelect.disabled = !connected;
       document.getElementById("btnSetTarget").disabled = !connected;
       rateSelect.disabled = !connected;
       document.getElementById("btnSetRate").disabled = !connected;
 
-      const btnRun = document.getElementById("btnToggleRun");
-      btnRun.disabled = !connected;
-      btnRun.textContent = isRunning ? "Stop" : "Avvia";
-      btnRun.className = isRunning ? "warn" : "ok";
-
       const csvSelect = document.getElementById("csvSelect");
       const hasCsvOptions = [...csvSelect.options].some(o => o.value !== "");
       document.getElementById("btnListCsv").disabled = !connected || isSyncing;
       csvSelect.disabled = !connected || !hasCsvOptions;
       document.getElementById("btnLoadCsv").disabled = !connected || isSyncing || !hasCsvOptions;
+      document.getElementById("btnDeleteCsv").disabled = !connected || isSyncing || !hasCsvOptions;
 
       const active = getDisplayedSnapshot();
       const rateMin = Number.isFinite(active.meta.rate)
@@ -562,6 +582,21 @@
 
       if (line.startsWith("CSV_LIST:")) {
         populateCsvSelect(line.slice(9).trim());
+        return;
+      }
+
+      if (line.startsWith("OK:DEL_CSV")) {
+        const deletedName = document.getElementById("csvSelect").value;
+        if (viewingArchive && archiveSnapshot.runId === deletedName) {
+          returnToLiveView(false);
+        }
+        log("CSV eliminato su FFat.");
+        sendCmd("LIST_CSV\n").catch(() => {});
+        return;
+      }
+
+      if (line.startsWith("ERR:DEL_CSV")) {
+        log("STAT: " + line);
         return;
       }
 
@@ -844,6 +879,18 @@
       }
     });
 
+    document.getElementById("btnDeleteCsv").addEventListener("click", async () => {
+      const name = document.getElementById("csvSelect").value;
+      if (!name || isSyncing) return;
+      if (!confirm(`Eliminare definitivamente "${name}.csv" dalla memoria FFat?`)) return;
+      try {
+        await sendCmd(`DEL_CSV:${name}\n`);
+        log(`Richiesta eliminazione ${name}...`);
+      } catch (err) {
+        log("ERRORE DEL_CSV: " + err.message);
+      }
+    });
+
     document.getElementById("btnReturnLive").addEventListener("click", () => {
       returnToLiveView(true);
     });
@@ -857,92 +904,83 @@
       }
     });
 
-    document.getElementById("btnTare").addEventListener("click", async () => {
-      try {
-        await sendCmd("TARE\n");
-        log("Inviato TARE...");
-      } catch (err) {
-        log("ERRORE TARE: " + err.message);
-      }
-    });
-
-    document.getElementById("btnToggleRun").addEventListener("click", async () => {
-      const isRunning =
-        liveSnapshot.meta.mode === "MONITORING" ||
-        liveSnapshot.meta.mode === "RUN" ||
-        liveSnapshot.meta.mode === "ALARM";
-      const cmd = isRunning ? "STOP" : "START";
+    document.getElementById("btnCycleAction").addEventListener("click", async () => {
+      const mode = liveSnapshot.meta.mode;
+      const isRunning = mode === "MONITORING" || mode === "RUN" || mode === "ALARM";
+      const cmd = isRunning ? "STOP" : (mode === "TARED" ? "START" : "TARE");
       try {
         await sendCmd(`${cmd}\n`);
-        log(`Inviato ${cmd}...`);
+        log(`Inviato ${cmd} (azione display)...`);
       } catch (err) {
         log(`ERRORE ${cmd}: ` + err.message);
       }
     });
 
-    document.getElementById("btnSetTarget").addEventListener("click", async () => {
-      const val = targetSelect.value;
+    document.getElementById("btnStopCycle").addEventListener("click", async () => {
       try {
-        await sendCmd(`SET_TARGET:${val}\n`);
-        log(`Inviato SET_TARGET:${val}...`);
+        await sendCmd("STOP\n");
+        log("Inviato STOP...");
+      } catch (err) {
+        log("ERRORE STOP: " + err.message);
+      }
+    });
+
+    document.getElementById("btnSetTarget").addEventListener("click", async () => {
+      try {
+        await sendCmd(`SET_TARGET:${targetSelect.value}\n`);
+        log(`Impostato target ${targetSelect.value}x...`);
       } catch (err) {
         log("ERRORE SET_TARGET: " + err.message);
       }
     });
 
     document.getElementById("btnSetRate").addEventListener("click", async () => {
-      const val = rateSelect.value;
       try {
-        await sendCmd(`SET_RATE:${val}\n`);
-        log(`Inviato SET_RATE:${val}...`);
+        await sendCmd(`SET_RATE:${rateSelect.value}\n`);
+        log(`Impostato rate ${rateSelect.value}s...`);
       } catch (err) {
         log("ERRORE SET_RATE: " + err.message);
       }
     });
 
-    document.getElementById("btnClear").addEventListener("click", () => {
-      if (viewingArchive) {
-        archiveSnapshot.series = [];
-        drawChart();
-        log("Vista archivio svuotata.");
-        return;
-      }
-      liveSnapshot.series = [];
-      liveSnapshot.runId = null;
-      liveSnapshot.meta = {
-        mode: liveSnapshot.meta.mode,
-        init: null,
-        curr: null,
-        dist: liveSnapshot.meta.dist,
-        durSec: null,
-        target: null,
-        growth: null,
-        rate: liveSnapshot.meta.rate,
-        closed: false
-      };
-      localStorage.removeItem(STORAGE_KEY);
-      drawChart();
-      log("Grafico e cache locale svuotati.");
+    btnTogglePass.addEventListener("click", () => {
+      const show = passInput.type === "password";
+      passInput.type = show ? "text" : "password";
+      btnTogglePass.textContent = show ? "Nascondi" : "Mostra";
+      btnTogglePass.setAttribute("aria-pressed", String(show));
     });
 
     document.getElementById("btnSend").addEventListener("click", async () => {
       const ssid = document.getElementById("ssid").value.trim();
-      const pass = document.getElementById("pass").value;
-      if (!ssid || !wifiChar) return;
+      const pass = passInput.value;
+      if (!ssid) {
+        log("ERRORE: inserisci l'SSID.");
+        return;
+      }
       try {
         await sendCmd(`${ssid}|${pass}\n`);
-        log(`Inviato SSID="${ssid}"...`);
+        log(`Inviate credenziali Wi-Fi per "${ssid}"...`);
+        passInput.type = "password";
+        btnTogglePass.textContent = "Mostra";
+        btnTogglePass.setAttribute("aria-pressed", "false");
       } catch (err) {
-        log("ERRORE scrittura: " + err.message);
+        log("ERRORE invio Wi-Fi: " + err.message);
       }
     });
 
     document.getElementById("btnDisconnect").addEventListener("click", () => {
-      if (device && device.gatt.connected) device.gatt.disconnect();
+      if (device && device.gatt && device.gatt.connected) {
+        device.gatt.disconnect();
+      }
+    });
+
+    document.getElementById("btnClear").addEventListener("click", () => {
+      logEl.textContent = "";
     });
 
     loadState();
     drawChart();
+    syncControlButtons(false);
   </script>
 </body>
 </html>
